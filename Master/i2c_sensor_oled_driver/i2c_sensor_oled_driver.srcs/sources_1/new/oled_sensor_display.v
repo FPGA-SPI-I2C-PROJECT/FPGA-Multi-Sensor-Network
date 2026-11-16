@@ -3,7 +3,7 @@
 // including blanks, so an omitted field cannot leave old pixels behind.
 module oled_sensor_display #(
     parameter integer CLK_HZ = 100_000_000,
-    parameter integer I2C_HZ = 100_000,
+    parameter integer I2C_HZ = 250_000,
     parameter integer OLED_HEIGHT = 32,
     parameter [6:0] OLED_ADDR = 7'h3C,
     parameter integer POWERUP_MS = 100,
@@ -84,33 +84,33 @@ module oled_sensor_display #(
         begin
             // Least significant byte is the leftmost column, bit 0 is top.
             case (character)
-                "T": pixels=40'h01017F0101;
-                "H": pixels=40'h7F0808087F;
-                "D": pixels=40'h1C2241417F;
-                "a": pixels=40'h7854545420;
-                "c": pixels=40'h2044444438;
-                "d": pixels=40'h7F44444830;
-                "e": pixels=40'h1854545438;
-                "i": pixels=40'h00407D4400;
-                "m": pixels=40'h780418047C;
-                "n": pixels=40'h780404087C;
-                "p": pixels=40'h081414147C;
-                "r": pixels=40'h080404087C;
-                "s": pixels=40'h2054545448;
-                "t": pixels=40'h20443F0404;
-                "u": pixels=40'h7C2040403C;
-                "y": pixels=40'h3C5050500C;
-                ":": pixels=40'h0000363600;
-                "0": pixels=40'h3E4549513E;
-                "1": pixels=40'h00407F4200;
-                "2": pixels=40'h4649516142;
-                "3": pixels=40'h314B454121;
-                "4": pixels=40'h107F121418;
-                "5": pixels=40'h3945454527;
-                "6": pixels=40'h3049494A3C;
-                "7": pixels=40'h0305097101;
-                "8": pixels=40'h3649494936;
-                "9": pixels=40'h1E29494906;
+                "T": pixels=40'h01_01_7F_01_01;
+                "H": pixels=40'h7F_08_08_08_7F;
+                "D": pixels=40'h1C_22_41_41_7F;
+                "a": pixels=40'h78_54_54_54_20;
+                "c": pixels=40'h20_44_44_44_38;
+                "d": pixels=40'h7F_44_44_48_30;
+                "e": pixels=40'h18_54_54_54_38;
+                "i": pixels=40'h00_40_7D_44_00;
+                "m": pixels=40'h78_04_18_04_7C;
+                "n": pixels=40'h78_04_04_08_7C;
+                "p": pixels=40'h08_14_14_14_7C;
+                "r": pixels=40'h08_04_04_08_7C;
+                "s": pixels=40'h20_54_54_54_48;
+                "t": pixels=40'h20_44_3F_04_04;
+                "u": pixels=40'h7C_20_40_40_3C;
+                "y": pixels=40'h3C_50_50_50_0C;
+                ":": pixels=40'h00_00_36_36_00;
+                "0": pixels=40'h3E_45_49_51_3E;
+                "1": pixels=40'h00_40_7F_42_00;
+                "2": pixels=40'h46_49_51_61_42;
+                "3": pixels=40'h31_4B_45_41_21;
+                "4": pixels=40'h10_7F_12_14_18;
+                "5": pixels=40'h39_45_45_45_27;
+                "6": pixels=40'h30_49_49_4A_3C;
+                "7": pixels=40'h03_05_09_71_01;
+                "8": pixels=40'h36_49_49_49_36;
+                "9": pixels=40'h1E_29_49_49_06;
                 default: pixels=0;
             endcase
             font_column = 0;

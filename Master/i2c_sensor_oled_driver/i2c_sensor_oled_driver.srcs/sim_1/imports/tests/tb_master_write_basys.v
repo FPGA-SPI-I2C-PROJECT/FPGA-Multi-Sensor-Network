@@ -1,5 +1,5 @@
 `timescale 1ns / 1ps
-module tb_master_write_basys_oled;
+module tb_master_write_basys;
     reg clk = 0;
     always #5 clk = ~clk; // Basys3: one 100 MHz tick every 10 ns.
 
@@ -319,7 +319,7 @@ module tb_master_write_basys_oled;
         reset = 0;
 
         // Select one call, then recompile and start a fresh simulation.
-        test_normal_write();
+        test_normal_write();    
         // test_address_nack();
         // test_data_nack();
         // test_sda_stuck();
