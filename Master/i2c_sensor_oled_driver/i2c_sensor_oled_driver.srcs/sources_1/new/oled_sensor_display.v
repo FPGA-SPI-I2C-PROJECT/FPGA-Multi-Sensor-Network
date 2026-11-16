@@ -21,6 +21,7 @@ module oled_sensor_display #(
     localparam [7:0] COM_CONFIG = OLED_HEIGHT == 64 ? 8'h12 : 8'h02;
     localparam [7:0] LAST_PAGE = OLED_HEIGHT/8-1;
     localparam WAIT_POWER=0, PREPARE=1, LAUNCH=2, WAIT_PACKET=3, IDLE=4, ERROR=5;
+    localparam PIXEL_PIPELINE_CYCLES = 4;
 
     reg [2:0] state;
     reg [1:0] packet;
@@ -34,12 +35,16 @@ module oled_sensor_display #(
     reg [7:0] data;
     wire [10:0] index;
     wire busy, done, nack, timeout_error;
+    wire [3:0] write_error_code;
 
-    i2c_write_master #(.CLK_HZ(CLK_HZ),.I2C_HZ(I2C_HZ),.TIMEOUT_MS(TIMEOUT_MS)) oled_bus (
+    i2c_master_write #(.CLK_HZ(CLK_HZ),.I2C_HZ(I2C_HZ),.TIMEOUT_MS(TIMEOUT_MS),.MODE(2),
+        .BYTE_DATA_SETTLE_TICKS(PIXEL_PIPELINE_CYCLES+1)) oled_bus (
         .clk(clk),.reset(reset),.start(start),.address(OLED_ADDR),
         .length(length),.byte_index(index),.byte_data(data),
         .busy(busy),.done(done),.nack(nack),.timeout_error(timeout_error),
-        .sda(oled_sda),.scl(oled_scl)
+        .sda(oled_sda),.scl(oled_scl),.error_code(write_error_code),
+        .timing_violation(),.error_state(),.error_byte_index(),
+        .byte_valid(1'b1),.error_bit_index(),.error_lines(),.cleanup_timeout()
     );
 
     function [7:0] text_char;
@@ -113,17 +118,8 @@ module oled_sensor_display #(
         end
     endfunction
 
-    // Four registered stages replace the long index -> /6 -> ASCII -> font
-    // combinational path. The unchanged I2C core advances byte_index in
-    // NEXT_BYTE and samples byte_data in LOAD_BYTE one quarter-period later.
-    // Therefore Q must be at least 5 clocks (default Q=250; test Q=12).
-    localparam PIXEL_PIPELINE_CYCLES = 4;
-    // synthesis translate_off
-    initial begin
-        if (CLK_HZ/(4*I2C_HZ) <= PIXEL_PIPELINE_CYCLES)
-            $fatal(1,"OLED I2C quarter-period must exceed the 4-clock pixel pipeline");
-    end
-    // synthesis translate_on
+    // The sender waits at least five ticks after advancing byte_index.
+    // These four pipeline stages turn the new index into a pixel byte.
     reg [10:0] pixel;
     reg [2:0] pixel_row, glyph_column, font_column_q;
     reg [4:0] character_index;
@@ -206,7 +202,7 @@ module oled_sensor_display #(
                 end
                 LAUNCH: if (!busy) begin start <= 1; state <= WAIT_PACKET; end
                 WAIT_PACKET: if (done) begin
-                    if (nack || timeout_error) begin
+                     if (write_error_code != 0) begin
                         error <= 1; ready <= 0;
                         nack_seen <= nack; timeout_seen <= timeout_error;
                         state <= ERROR;

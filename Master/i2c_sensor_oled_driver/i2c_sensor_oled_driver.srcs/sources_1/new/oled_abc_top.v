@@ -38,7 +38,7 @@ module oled_abc_top #(
     wire busy, done, nack, timeout_error;
     reg pass, fail, nack_seen, timeout_seen;
 
-    i2c_write_master #(.CLK_HZ(CLK_HZ), .I2C_HZ(I2C_HZ),
+    i2c_master_write #(.CLK_HZ(CLK_HZ), .I2C_HZ(I2C_HZ),
         .TIMEOUT_MS(TIMEOUT_MS)) master (
         .clk(clk), .reset(reset), .start(start), .address(OLED_ADDR),
         .length(length), .byte_index(index), .byte_data(data),

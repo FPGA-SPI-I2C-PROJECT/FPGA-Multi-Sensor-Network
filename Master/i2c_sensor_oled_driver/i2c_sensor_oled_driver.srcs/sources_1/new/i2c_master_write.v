@@ -1,135 +1,313 @@
 `timescale 1ns / 1ps
-// Single-master, write-only I2C packet transmitter. No derived logic clocks.
-// byte_data must be combinational data selected by byte_index.
-// Packet: START, {address,0}, byte_data[0..length-1], STOP.
-module i2c_write_master #(
-    parameter integer CLK_HZ = 100_000_000, // 100 MHz
-    parameter integer I2C_HZ = 100_000, // 100 kHz // T = 1 / 100k = 10 us
-    parameter integer TIMEOUT_MS = 250  // 250 ms
+// SSD1306 I2C writer for Basys3. SDA carries the bit, SCL tells the OLED
+// when to read it. A tick lasts 10 ns with the default 100 MHz system clock.
+module i2c_master_write #(
+    parameter integer CLK_HZ = 100_000_000,
+    parameter integer I2C_HZ = 250_000,           // Requested upper limit for SCL.
+    parameter integer TIMEOUT_MS = 250,
+    parameter integer MODE = 0,                  // 0: auto, 1: Standard, 2: Fast.
+    parameter integer ALLOW_SLOWER = 1,          // Allow the mode limit and timing budget to slow the bus.
+    parameter integer MAX_WRITE_BYTES = 2047,    // Preserve the existing 11-bit length.
+    parameter integer BYTE_DATA_SETTLE_TICKS = 5, // Supports the OLED's 4-tick pipeline.
+    // A larger minimum in the attached device or board data can be entered here.
+    parameter integer SCL_LOW_MIN_NS = 0,
+    parameter integer SCL_HIGH_MIN_NS = 0,
+    parameter integer START_HOLD_MIN_NS = 0,
+    parameter integer STOP_SETUP_MIN_NS = 0,
+    parameter integer DATA_SETUP_MIN_NS = 0,
+    parameter integer DATA_HOLD_MIN_NS = 0,
+    parameter integer BUS_FREE_MIN_NS = 0,
+    parameter integer EXTRA_MARGIN_NS = 0,
+    parameter integer DATA_VALID_MAX_NS = 0,     // 0 uses the mode maximum.
+    parameter integer ACK_VALID_MAX_NS = 0,      // 0 uses the mode maximum.
+    // From an FPGA output command to valid voltage at the receiver. These
+    // are provisional board budgets. Enter verified bounds for the real bus.
+    parameter integer SDA_RISE_BOUND_NS = 350,
+    parameter integer SDA_FALL_BOUND_NS = 200,
+    parameter integer SCL_RISE_BOUND_NS = 350,
+    parameter integer SCL_FALL_BOUND_NS = 200,
+    parameter integer BUS_RISE_MEASURED_NS = 0, // 30% to 70%, 0 if unmeasured.
+    parameter integer BUS_FALL_MEASURED_NS = 0,
+    parameter integer CHECK_BYTE_VALID = 0      // Enable for a source that may run out of data.
 )(
-    input clk,
-    input reset,
-    input start,
-    input [6:0] address,
-    input [10:0] length,                // 총 몇 Byte 데이터를 보낼거고
-    input [7:0] byte_data,              // 현재 보낼 데이터는 무엇인지
-    output reg [10:0] byte_index,       // 지금까지 몇 바이트를 보냈는지
-    output reg busy, output reg done,   //
-    output reg nack, output reg timeout_error,
-    inout wire sda, inout wire scl
+    input wire clk, reset, start,
+    input wire [6:0] address,
+    input wire [10:0] length,
+    input wire [7:0] byte_data,
+    output reg [10:0] byte_index,
+    output reg busy, done, nack, timeout_error,
+    inout wire sda, scl,
+    output reg timing_violation,                 // Configuration rejected before START.
+    output reg [3:0] error_code, error_state,
+    output reg [10:0] error_byte_index,
+    input wire byte_valid,                       // Only sampled when CHECK_BYTE_VALID is set.
+    output reg [3:0] error_bit_index,             // 7..0 for data, 8 for ACK.
+    output reg [1:0] error_lines,                 // {SCL, SDA} at the first error.
+    output reg cleanup_timeout                   // An earlier error was followed by a timeout.
 );
-    localparam integer Q = CLK_HZ / (4 * I2C_HZ);   // 100 kHz의 1/4주기
-    localparam integer LIMIT = (CLK_HZ / 1000) * TIMEOUT_MS;
+    function [63:0] maximum;
+        input [63:0] a, b;
+        begin maximum = a > b ? a : b; end
+    endfunction
 
-    localparam [4:0] IDLE=0, BUS_FREE=1, START_HOLD=2, START_LOW=3,
-        BIT_SET=4, BIT_RISE=5, BIT_HIGH=6, BIT_FALL=7,
-        ACK_SET=8, ACK_RISE=9, ACK_HIGH=10, ACK_FALL=11,
-        NEXT_BYTE=12, LOAD_BYTE=13, STOP_SET=14, STOP_RISE=15,
-        STOP_HIGH=16, STOP_RELEASE=17, STOP_FREE=18;
+    function [63:0] nonnegative;
+        input integer value;
+        begin nonnegative = value > 0 ? value : 0; end
+    endfunction
 
-    reg [4:0] state;
-    reg [31:0] divider, watchdog;
+    function [63:0] ticks;
+        input [63:0] ns;
+        begin ticks = (ns * CLK_HZ + 999_999_999) / 1_000_000_000; end
+    endfunction
+
+    function integer tighten_max;
+        input integer mode_max, requested_max;
+        begin
+            tighten_max = requested_max > 0 && requested_max < mode_max ?
+                requested_max : mode_max;
+        end
+    endfunction
+
+    // NXP UM10204 Table 11 and SSD1306 Rev. 1.1, Table 13-6.
+    // SSD1306 limits SCL to 400 kHz and requires 300 ns of SDAIN hold.
+    localparam FAST = MODE == 2 || (MODE == 0 && I2C_HZ > 100_000);
+    localparam integer RATE_LIMIT = FAST ? 400_000 : 100_000;
+    localparam integer RATE_HZ = I2C_HZ > RATE_LIMIT ? RATE_LIMIT : I2C_HZ;
+    localparam integer SAFE_RATE_HZ = RATE_HZ > 0 ? RATE_HZ : 1;
+    localparam [63:0] PERIOD_REQUEST = (64'd0 + CLK_HZ + SAFE_RATE_HZ - 1) / SAFE_RATE_HZ;
+    localparam [63:0] LOW_NS = maximum(FAST ? 1300 : 4700, nonnegative(SCL_LOW_MIN_NS));
+    localparam [63:0] HIGH_NS = maximum(FAST ? 600 : 4000, nonnegative(SCL_HIGH_MIN_NS));
+    localparam [63:0] HOLD_NS = maximum(300, nonnegative(DATA_HOLD_MIN_NS));
+    localparam [63:0] SETUP_NS = maximum(FAST ? 100 : 250, nonnegative(DATA_SETUP_MIN_NS));
+    localparam [63:0] MARGIN_NS = nonnegative(EXTRA_MARGIN_NS);
+    localparam integer DATA_VALID_NS = tighten_max(FAST ? 900 : 3450, DATA_VALID_MAX_NS);
+    localparam integer ACK_VALID_NS = tighten_max(FAST ? 900 : 3450, ACK_VALID_MAX_NS);
+    localparam [63:0] SDA_VALID_NS = maximum(nonnegative(SDA_RISE_BOUND_NS), nonnegative(SDA_FALL_BOUND_NS));
+    localparam [63:0] SCL_FALL_NS = nonnegative(SCL_FALL_BOUND_NS);
+
+    // In Fast-mode, require consecutive samples spanning at least 50 ns.
+    localparam integer FILTER_SAMPLES = FAST ? ticks(50) + 1 : 1;
+    localparam [63:0] SCL_RISE = ticks(nonnegative(SCL_RISE_BOUND_NS));
+    localparam [63:0] HIGH_DETECT = SCL_RISE + FILTER_SAMPLES + 3;
+    // Budget the fall before counting Hold, and allow byte_data to settle.
+    localparam [63:0] HOLD = maximum(nonnegative(BYTE_DATA_SETTLE_TICKS),
+        ticks(SCL_FALL_NS + HOLD_NS + MARGIN_NS));
+    localparam [63:0] SETUP = maximum(1, ticks(SDA_VALID_NS + SETUP_NS + MARGIN_NS));
+    localparam [63:0] LOW = maximum(ticks(SCL_FALL_NS + LOW_NS + MARGIN_NS),
+        maximum(HOLD + SETUP, ticks(SCL_FALL_NS + ACK_VALID_NS + SETUP_NS + MARGIN_NS)));
+    localparam [63:0] PERIOD_MIN = LOW + HIGH_DETECT + maximum(1, ticks(HIGH_NS + MARGIN_NS));
+    // The next SCL edge may rise faster than the previous one. Leave room
+    // for that difference so the time between pin edges meets the target.
+    localparam [63:0] PERIOD = maximum(PERIOD_REQUEST + SCL_RISE, PERIOD_MIN);
+    localparam [63:0] HIGH = PERIOD - LOW - HIGH_DETECT;
+    localparam [63:0] START_HOLD = maximum(1, ticks(nonnegative(SDA_FALL_BOUND_NS) +
+        maximum(FAST ? 600 : 4000, nonnegative(START_HOLD_MIN_NS)) + MARGIN_NS));
+    localparam [63:0] STOP_SETUP = maximum(1,
+        ticks(maximum(FAST ? 600 : 4000, nonnegative(STOP_SETUP_MIN_NS)) + MARGIN_NS));
+    localparam [63:0] FREE = maximum(1, ticks(maximum(FAST ? 1300 : 4700, nonnegative(BUS_FREE_MIN_NS)) +
+        maximum(nonnegative(SDA_RISE_BOUND_NS), nonnegative(SCL_RISE_BOUND_NS)) + MARGIN_NS));
+    localparam [63:0] LIMIT = maximum(1, (64'd1 * CLK_HZ * TIMEOUT_MS + 999) / 1000);
+    localparam integer TIMER_W = $clog2(maximum(maximum(PERIOD, START_HOLD),
+        maximum(STOP_SETUP + HIGH_DETECT, FREE)) + 1);
+    localparam integer WATCHDOG_W = LIMIT > 1 ? $clog2(LIMIT) : 1;
+
+    localparam VALID_CONFIG = CLK_HZ > 0 && I2C_HZ > 0 && TIMEOUT_MS > 0 &&
+        MODE >= 0 && MODE <= 2 && MAX_WRITE_BYTES > 0 && MAX_WRITE_BYTES <= 2047 &&
+        BYTE_DATA_SETTLE_TICKS > 0 &&
+        SCL_LOW_MIN_NS >= 0 && SCL_HIGH_MIN_NS >= 0 && START_HOLD_MIN_NS >= 0 &&
+        STOP_SETUP_MIN_NS >= 0 && DATA_SETUP_MIN_NS >= 0 && DATA_HOLD_MIN_NS >= 0 &&
+        BUS_FREE_MIN_NS >= 0 && EXTRA_MARGIN_NS >= 0 && DATA_VALID_MAX_NS >= 0 &&
+        ACK_VALID_MAX_NS >= 0 && SDA_RISE_BOUND_NS >= 0 && SDA_FALL_BOUND_NS >= 0 &&
+        SCL_RISE_BOUND_NS >= 0 && SCL_FALL_BOUND_NS >= 0 &&
+        BUS_RISE_MEASURED_NS >= 0 && BUS_RISE_MEASURED_NS <= 300 &&
+        BUS_FALL_MEASURED_NS >= 0 && BUS_FALL_MEASURED_NS <= 300 &&
+        // Check the latest time we can make a data bit valid at the pin.
+        HOLD + ticks(SDA_VALID_NS) <= (64'd1 * DATA_VALID_NS * CLK_HZ) / 1_000_000_000 &&
+        (ALLOW_SLOWER != 0 || (I2C_HZ <= RATE_LIMIT && PERIOD_REQUEST + SCL_RISE >= PERIOD_MIN));
+
+    localparam [3:0] IDLE=0, BUS_FREE=1, START_WAIT=2, BIT_HOLD=3, BIT_SETUP=4,
+        WAIT_HIGH=5, BIT_HIGH=6, STOP_WAIT=7, STOP_FREE=8;
+    localparam [3:0] ERR_NONE=0, ERR_TIMING=1, ERR_LENGTH=2, ERR_ADDRESS_NACK=3,
+        ERR_DATA_NACK=4, ERR_SCL_TIMEOUT=5, ERR_BUS_BUSY=6, ERR_TIMEOUT=7,
+        ERR_BUS_CONDITION=8, ERR_UNDERRUN=9;
+
+    reg [3:0] state;
+    reg [TIMER_W-1:0] remaining;
+    reg [WATCHDOG_W-1:0] watchdog;
     reg sda_low, scl_low;
     reg [7:0] shift;
     reg [2:0] bit_index;
-    reg sending_address;
     reg [10:0] count;
-    
-    (* ASYNC_REG = "TRUE" *) reg [1:0] sda_sync, scl_sync;  // 동기화 레지스터 [1]: prev_sync
+    reg address_byte, ack_slot, load_next, stopping, stretched;
+    (* ASYNC_REG = "TRUE" *) reg [1:0] sda_sync, scl_sync;
+    reg [FILTER_SAMPLES-1:0] sda_samples, scl_samples;
+    reg sda_in, scl_in, sda_previous, scl_previous;
+    // In these phases the Master expects SDA to stay fixed. Its own START
+    // and STOP take place in other states.
+    wire unexpected_sda_edge = (state == WAIT_HIGH || state == BIT_HIGH || state == STOP_WAIT) &&
+        scl_in && scl_previous && sda_in != sda_previous;
+
+    wire [3:0] timeout_code = (state == WAIT_HIGH && !scl_in) ? ERR_SCL_TIMEOUT :
+        ((state == BUS_FREE || state == STOP_FREE) && (!sda_in || !scl_in)) ? ERR_BUS_BUSY :
+        ERR_TIMEOUT;
+
+    // Open drain: drive a zero, or let the pull-up bring the wire high.
     assign sda = sda_low ? 1'b0 : 1'bz;
     assign scl = scl_low ? 1'b0 : 1'bz;
 
     always @(posedge clk) begin
         if (reset) begin
-            // sda, scl의 default 값은 High
-            sda_sync <= 2'b11;
-            scl_sync <= 2'b11;
+            sda_sync <= 0; scl_sync <= 0;
+            sda_samples <= 0; scl_samples <= 0;
+            sda_in <= 0; scl_in <= 0;
+            sda_previous <= 0; scl_previous <= 0;
         end else begin
-            // Signal Synchronization
             sda_sync <= {sda_sync[0], sda};
             scl_sync <= {scl_sync[0], scl};
+            sda_samples <= (sda_samples << 1) | sda_sync[1];
+            scl_samples <= (scl_samples << 1) | scl_sync[1];
+            if (&sda_samples) sda_in <= 1;
+            else if (~|sda_samples) sda_in <= 0;
+            if (&scl_samples) scl_in <= 1;
+            else if (~|scl_samples) scl_in <= 0;
+            sda_previous <= sda_in;
+            scl_previous <= scl_in;
         end
     end
 
+    // The byte index is zero-based. Address errors can be identified by
+    // their code. Keep the first snapshot if STOP later fails as well.
+    task record_error;
+        input [3:0] code;
+        begin
+            if (error_code == ERR_NONE) begin
+                error_code <= code;
+                error_state <= state;
+                error_byte_index <= byte_index;
+                error_bit_index <= ack_slot ? 4'd8 : {1'b0, bit_index};
+                error_lines <= {scl_in, sda_in};
+            end
+        end
+    endtask
+
     always @(posedge clk) begin
         if (reset) begin
-            state <= IDLE;
-            divider <= 0; watchdog <= 0;
+            state <= IDLE; remaining <= 0; watchdog <= 0;
             sda_low <= 0; scl_low <= 0;
-            busy <= 0; done <= 0; nack <= 0; timeout_error <= 0;
-            byte_index <= 0; count <= 0;
-            shift <= 0; bit_index <= 7; sending_address <= 1;
+            busy <= 0; done <= 0; nack <= 0; timeout_error <= 0; timing_violation <= 0;
+            error_code <= ERR_NONE; error_state <= IDLE; error_byte_index <= 0;
+            error_bit_index <= 0; error_lines <= 0; cleanup_timeout <= 0;
+            byte_index <= 0; count <= 0; shift <= 0; bit_index <= 7;
+            address_byte <= 0; ack_slot <= 0; load_next <= 0; stopping <= 0; stretched <= 0;
         end else begin
-            done <= 0;
+            done <= 0; // A completion pulse, including failed requests.
             if (!busy) begin
-                divider <= 0; watchdog <= 0;
-                // start 신호가 오면 I2C 통신을 시작한다.
                 if (start) begin
-                    busy <= 1; nack <= 0; timeout_error <= 0;   // busy <= 1: i2c 통신을 하는 중
-                    byte_index <= 0; count <= length;
-                    shift <= {address, 1'b0};
-                    bit_index <= 7; sending_address <= 1;   //
-                    state <= BUS_FREE;  // state를 BUS_FREE로 전환
+                    nack <= 0; timeout_error <= 0; timing_violation <= 0;
+                    error_code <= ERR_NONE; error_state <= IDLE; error_byte_index <= 0;
+                    error_bit_index <= 0; error_lines <= 0; cleanup_timeout <= 0;
+                    byte_index <= 0;
+                    if (!VALID_CONFIG || length > MAX_WRITE_BYTES) begin
+                        timing_violation <= !VALID_CONFIG;
+                        error_code <= !VALID_CONFIG ? ERR_TIMING : ERR_LENGTH;
+                        done <= 1;
+                    end else begin
+                        shift <= {address, 1'b0}; // Append the write bit to the address.
+                        count <= length; bit_index <= 7;
+                        address_byte <= 1; ack_slot <= 0; load_next <= 0; stopping <= 0;
+                        watchdog <= 0; remaining <= FREE; busy <= 1; state <= BUS_FREE;
+                    end
                 end
-            end
-            // watchdog은 timeout error를 판단하는 역할
-            else if (watchdog >= LIMIT-1) begin
-                // A stuck clock cannot carry a valid STOP: release both pins.
-                timeout_error <= 1;
-                // sda_low, scl_low를 0으로 하면 external pull-up register에 의해 SCL과 SDA는 High가 된다.
+            end else if (watchdog == LIMIT-1) begin
+                // A stuck line can prevent STOP. Release both outputs.
                 sda_low <= 0; scl_low <= 0;
-                busy <= 0; done <= 1; state <= IDLE;    // i2c 통신이 가능한 초기 상태로 돌린다.
+                busy <= 0; done <= 1; timeout_error <= 1;
+                if (error_code != ERR_NONE) cleanup_timeout <= 1;
+                record_error(timeout_code);
+                state <= IDLE;
+            end else if (unexpected_sda_edge) begin
+                // A START or STOP we did not request was seen mid-transfer.
+                // Let both lines go so that this Master does not add a STOP.
+                record_error(ERR_BUS_CONDITION);
+                sda_low <= 0; scl_low <= 0;
+                busy <= 0; done <= 1;
+                state <= IDLE;
             end else begin
-                watchdog <= watchdog + 1;
-                // divider는 100 khZ의 1/4주기를 센다.
-                if (divider == Q-1) begin
-                    divider <= 0;
-                    case (state)
-                        BUS_FREE: if (sda_sync[1] && scl_sync[1]) begin                 // SDA 버스가 FREE한 상태(비어있는 상태)
-                            sda_low <= 1; state <= START_HOLD;                          // start 신호가 오면 1/4 SCL_PERIOD(=2.5 us) 뒤에 SDA를 Low로.
+                watchdog <= watchdog + 1'b1;
+                if (remaining > 1) remaining <= remaining - 1'b1;
+                case (state)
+                    BUS_FREE, STOP_FREE: begin
+                        if (!sda_in || !scl_in) remaining <= FREE;
+                        else if (remaining == 1) begin
+                            if (state == STOP_FREE) begin
+                                busy <= 0; done <= 1; state <= IDLE;
+                            end else begin
+                                sda_low <= 1; // SDA falls while SCL is high: START.
+                                remaining <= START_HOLD; state <= START_WAIT;
+                            end
                         end
-                        START_HOLD: begin scl_low <= 1; state <= START_LOW; end         // SDA가 Low가 되고 1/4 SCL_PERIOD 뒤에 SCL도 Low로 만들어 I2C 통신 start.
-                        START_LOW: state <= BIT_SET;                                    // 1/4 SCL_PERIOD: state를 BIT_SET으로 전환
-                        BIT_SET: begin
-                            // 2/4 SCLPERIOD: slave address를 보내기 시작. shift reg의 MSB부터 보낸다. sda_low는 HIGH일 때 SDA를 LOW로 만드므로, shift[bit_index]의 값과 반전된 값을 넣어야한다. ex) shift[7] = 1 => sda_low = 0
-                            // 7/4 SCL_PERIOD: bit_index = 6. shift[6]에 따라서 SDA 값을 정하고 state <= RISE로 이동.
-                            sda_low <= !shift[bit_index]; state <= BIT_RISE;
+                    end
+                    START_WAIT: if (remaining == 1) begin
+                        scl_low <= 1;
+                        remaining <= HOLD; state <= BIT_HOLD;
+                    end
+                    BIT_HOLD: if (remaining == 1) begin
+                        // SCL is low and the old bit has met its Hold time.
+                        if (stopping) sda_low <= 1;
+                        else if (ack_slot) sda_low <= 0; // Let the OLED answer.
+                        else if (load_next) begin
+                            load_next <= 0;
+                            if (CHECK_BYTE_VALID != 0 && !byte_valid) begin
+                                // End the packet before sending a fabricated byte.
+                                record_error(ERR_UNDERRUN);
+                                sda_low <= 1; stopping <= 1;
+                            end else begin
+                                shift <= byte_data; sda_low <= !byte_data[7];
+                            end
+                        end else sda_low <= !shift[bit_index];
+                        remaining <= LOW - HOLD; state <= BIT_SETUP;
+                    end
+                    BIT_SETUP: if (remaining == 1) begin
+                        // SDA has had time to settle and meet Setup. Let SCL rise.
+                        scl_low <= 0; stretched <= 0;
+                        remaining <= HIGH_DETECT; state <= WAIT_HIGH;
+                    end
+                    WAIT_HIGH: if (remaining == 1) begin
+                        if (!scl_in) stretched <= 1;
+                        else begin
+                            // Preserve the pause before the next edge after a stretch.
+                            remaining <= (stopping ? STOP_SETUP : HIGH) +
+                                (stretched ? HIGH_DETECT : 0);
+                            state <= stopping ? STOP_WAIT : BIT_HIGH;
                         end
-                        BIT_RISE: begin
-                            scl_low <= 0; state <= BIT_HIGH; end                        // 3/4 SCL_PERIOD: SCL의값을 반전시켜야함. (LOW -> HIGH) 아직까지 SDA에는 shift[7] 값을 나타낸다. 첫 번째 데이터를 보낼 때만 3/4 SCL_PERIOD에서 SCL이 반전되고 이후로는 2/4, 4/4 SCL_PERIOD에서 SCL이 반전된다.
-                        BIT_HIGH: if (scl_sync[1]) state <= BIT_FALL;                   // 5/4 SCL_PERIOD: scl_sync[1] =1 --> 이전에 scl = 1 --> state를 BIT_FALL로
-                        BIT_FALL: begin                                                 // 6/4 SCL_PERIOD: 여기서 SDA에 다른 데이터를 보낼 준비를 해야함.
-                            scl_low <= 1;                                               // scl_low <= 1 --> SCL을 HIGH -> LOW.
-                            if (bit_index == 0) state <= ACK_SET;                       // bit_index가 0이면, 이미 모든 데이터를 SDA에 반영한 상태일 것이기 때문에 state를 ACK로 보낸다.
-                            else begin bit_index <= bit_index-1; state <= BIT_SET; end  // bit_index를 낮춰서 다음 비트를 보낼 준비를 한다. 비트를 보내야하니, state를 BIT_SET 상태로 이동.
-                        end
-                        ACK_SET: begin sda_low <= 0; state <= ACK_RISE; end             // 35/4 SCL_PERIOD: SDA를 High-Z 상태로 설정해서 Slave에서 오는 ACK 신호를 읽는다. 그리고, ACK_RISE 상태로 이동
-                        ACK_RISE: begin scl_low <= 0; state <= ACK_HIGH; end            // 36/4 SCL_PERIOD: scl도 HIGH로 만들어서 통신 ACK 신호를 읽게 한다.
-                        ACK_HIGH: if (scl_sync[1]) begin                                // Slave가 ACK을 보낸 경우 10 ns 전의 SDA는 LOW이다. 그런데, 10 ns 전의 SDA가 HIGH라면, Slave가 NACK을 보낸 것이기 때문에, nack <=1로 해준다. ACK_FALL 상태로 이동한다.
-                            if (sda_sync[1]) nack <= 1;
-                            state <= ACK_FALL;
-                        end
-                        ACK_FALL: begin scl_low <= 1; state <= NEXT_BYTE; end           // 0/4 SCL_PERIOD: scl_low를 HIGH -> LOW로 떨어뜨리고, state를 NEXT_BYTE로.
-                        NEXT_BYTE: begin                                                // 1/4 SCLK_PERIOD: 새로운 데이터 전송을 준비하는 상태.
-                            if (nack) state <= STOP_SET;                                // nack =1 이라면 Slave가 데이터를 다 받았다는 것이므로, STOP_SET 상태로 이동.
-                            else if (sending_address) begin                             // Slave ACK를 보낸 상태. sending_address가 1이라면 방금 보낸 1 byte는 slave의 address이다.
-                                sending_address <= 0;                                   // sending_address를 0으로 하고, 이제 1byte data를 보내야 한다.
-                                if (count == 0) state <= STOP_SET;                      // count == 0: 보낼 byte가 없다면 STOP_SET state로,
-                                else state <= LOAD_BYTE;                                // count가 0이 아니라면 아직 보낼 데이터가 남아있다. LOAD_BYTE 단계로 이동.
-                            end else if (byte_index == count-1) state <= STOP_SET;      // sending_address가 1이 아니야. 방금 보낸 1byte는 진짜 data였어. 그러면 byte_index가 count -1과 같은지 확인해. 같다면, 보내야할 데이터를 다 보낸 것이기 때문에, STOP_SET state로 이동해.
-                            else begin byte_index <= byte_index+1; state <= LOAD_BYTE; end  // byte_index가 count와 같지 않다면, 아직 data를 덜 보낸 것이기 때문에, byte_index를 +1 해주고, LOAD_BYTE로 이동해.
-                        end
-                        LOAD_BYTE: begin
-                            shift <= byte_data; bit_index <= 7; state <= BIT_SET;       // 2/4 SCLK_PERIOD: shift reg에 진짜 데이터인 byte_data를 실을거야. 다시 MSB부터 보내야 하니, bit_index를 0 -> 7로 해주고, state를 BIT_SET 상태로 바꿀게. 그러면 3/4 SCL_PERIOD가 되는 시점에 BIT_SET 상태에서 시작할 수 있어.
-                        end
-                        STOP_SET: begin sda_low <= 1; state <= STOP_RISE; end           // 2/4 SCLK_PERIOD: NEXT_BYTE 상태에서 1. slave에서 NACK 신호를 받았거나 2. count == 0이라 더이상 보낼 데이터가 없거나 3. byte_index가 count -1과 같아서 더이상 보낼 데이터가 없으면, STOP_SET으로 오게 된다. SDA를 LOW로 만든다. 
-                        STOP_RISE: begin scl_low <= 0; state <= STOP_HIGH; end          // 3/4 SCL_PERIOD: SCL을 먼저 LOW -> HIGH로 먼저 HIGH로 만들고, STOP_HIGH 상태로 이동한다.
-                        STOP_HIGH: if (scl_sync[1]) state <= STOP_RELEASE;              // 4/4 SCL_PERIOD: 10 ns 전 SCL이 HIGH로 안정된 상태이면 STOP_RELEASE 상태로 이동.
-                        STOP_RELEASE: begin sda_low <= 0; state <= STOP_FREE; end       // SDA를 HIGH로 만들어 STOP condition으로 만들어준다. slave address를 포함한 데이터를 보낼 때는 SCL의 타이밍에 SDA를 맞춰야 하지만, START/STOP condition에서는 SDA에 맞춰서 SCL이 결정되어야 한다. STOP_FREE 상태로 이동.
-                        STOP_FREE: begin busy <= 0; done <= 1; state <= IDLE; end       // STOP_FREE 상태에서는 i2c 통신이 끝났기 때문에 busy =0, done = 1로 설정해주고, state를 IDLE로 바꿔준다.
-                        default: state <= STOP_SET;
-                    endcase
-                end else divider <= divider+1;
+                    end
+                    BIT_HIGH: if (remaining == 1) begin
+                        scl_low <= 1; remaining <= HOLD; state <= BIT_HOLD;
+                        if (ack_slot) begin
+                            ack_slot <= 0;
+                            if (sda_in) begin
+                                nack <= 1; stopping <= 1;
+                                record_error(address_byte ? ERR_ADDRESS_NACK : ERR_DATA_NACK);
+                            end else if (address_byte ? (count == 0) : (byte_index == count-1'b1)) begin
+                                stopping <= 1;
+                            end else begin
+                                if (!address_byte) byte_index <= byte_index + 1'b1;
+                                address_byte <= 0; bit_index <= 7; load_next <= 1;
+                            end
+                        end else if (bit_index == 0) ack_slot <= 1;
+                        else bit_index <= bit_index - 1'b1;
+                    end
+                    STOP_WAIT: if (remaining == 1) begin
+                        sda_low <= 0; // SDA rises while SCL is high: STOP.
+                        remaining <= FREE; state <= STOP_FREE;
+                    end
+                    default: begin
+                        sda_low <= 0; scl_low <= 0;
+                        busy <= 0; done <= 1; state <= IDLE;
+                        timing_violation <= 1;
+                        record_error(ERR_TIMING);
+                    end
+                endcase
             end
         end
     end

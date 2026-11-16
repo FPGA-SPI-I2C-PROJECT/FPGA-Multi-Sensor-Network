@@ -22,3 +22,13 @@
 # OS Specific Files
 .DS_Store
 Thumbs.db
+
+# Publish only next md files among Markdown files
+*.md
+!README.md
+!VALIDATION_SENSOR_MASTER.md
+!README_SENSOR_MASTER.md
+!README_NETWORK.md
+!I2C_OPTIMIZATION_PROPOSAL.md
+!VALIDATION.md
+!README_SLAVE_SPI.md

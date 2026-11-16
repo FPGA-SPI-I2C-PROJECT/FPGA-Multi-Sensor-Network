@@ -57,7 +57,7 @@ module my_i2c_master #(
     reg [2:0] state, prev_state;  // IDLE -> START_CONDITION ->
     reg [$clog2(BYTE_MAX)-1:0] tx_cnt;
     reg [$clog2(I2C_HZ/2)-1:0] HALF_SCL_FREQ;
-    reg [$clog2(CLK_HZ / I2C_HZ)-1:0] time_cnt, scl_cnt;
+    reg [$clog2(CLK_HZ / I2C_HZ)-1:0] sda_cnt, scl_cnt;
     reg [$clog2(CLK_TICK_FOR_TIMEOUT)-1:0] watchdog;
     reg [7:0] shift;
     reg [2:0] bit_index;
@@ -87,10 +87,21 @@ module my_i2c_master #(
         end
     end
 
+    always @(*) begin
+        case(state)
+            START_CONDITION: begin
+                if(prev_state == IDLE) begin
+                    scl_cnt = 0;
+                    scl_low = 0;
+                end
+            end
+        endcase
+    end
+
     always @(posedge clk, posedge reset) begin
         if (reset) begin
             state <= IDLE;
-            time_cnt <= 0; scl_cnt <= 0;watchdog <= 0;
+            sda_cnt <= 0; scl_cnt <= 0;watchdog <= 0;
             sda_low <= 0; scl_low <= 0;
             busy <= 0; done <= 0; nack <=0; timeout_error <= 0;
             byte_index <= 0; tx_cnt <= 0;
@@ -100,7 +111,7 @@ module my_i2c_master #(
 
         else begin
             if(!busy) begin
-                time_cnt <= 0;  watchdog <= 0;
+                sda_cnt <= 0;  watchdog <= 0; scl_cnt <= 0;
                 if(start) begin
                     busy <= 1; done <= 1'b0; nack <= 1'b0; timeout_error <= 1'b0;
                     byte_index <= 0; tx_cnt <= length;
@@ -122,27 +133,28 @@ module my_i2c_master #(
                 case (state)
                     START_CONDITION: begin
                         if(prev_state == IDLE) begin
-                            time_cnt <= 0;
+                            sda_cnt <= 0;
+                            scl_cnt <= 0;
                             sda_low <= 1'b1;
                         end
 
-                        else if(time_cnt >= (CLK_TICK_FOR_START_HOLDTIME_MIN * (100 + MARGIN_PERCENT))/100 -1) begin
-                            time_cnt <= 0;
+                        else if(sda_cnt >= (CLK_TICK_FOR_START_HOLDTIME_MIN * (100 + MARGIN_PERCENT))/100 -1) begin
+                            scl_cnt <= 1; sda_cnt <= 1;
                             scl_low <= 1'b1;
                             state <= DATA_SETUP;
                         end
 
-                        else time_cnt <= time_cnt + 1;
+                        else scl_cnt <= scl_cnt + 1;
                     end
 
                     DATA_SETUP: begin
                         if(timing_state == SETUP_LONGER_THAN_I2CHALF) begin
                             if(prev_state == START_CONDITION) begin
                                 sda_low <= !shift[bit_index];
-                                time_cnt <= 0;
+                                sda_cnt <= 0;
                             end
-                            else if (time_cnt >= (DATA_SETUPTIME_MIN * (100 + MARGIN_PERCENT))/100 -1) begin
-                                time_cnt <= 0;
+                            else if (sda_cnt >= (DATA_SETUPTIME_MIN * (100 + MARGIN_PERCENT))/100 -1) begin
+                                sda_cnt <= 0;
                                 scl_low <= 1'b0;
                             end
                         end
@@ -150,27 +162,27 @@ module my_i2c_master #(
                         else begin
                             if(prev_state == START_CONDITION) begin
                                 sda_low <= !shift[bit_index];
-                                time_cnt <= 0;
+                                sda_cnt <= 0;
                             end
-                            else if (time_cnt >= I2C_PERIOD/2 - (DATA_SETUPTIME_MIN * (100 + MARGIN_PERCENT))/100 -1) begin
-                                time_cnt <= 0;
+                            else if (sda_cnt >= I2C_PERIOD/2 - (DATA_SETUPTIME_MIN * (100 + MARGIN_PERCENT))/100 -1) begin
+                                sda_cnt <= 0;
                                 scl_low <= 1'b0;
-                                state <= state
+                                state <= state;
                             end
 
-                            else time_cnt <= time_cnt + 1;
+                            else sda_cnt <= sda_cnt + 1;
                         end
                         
-                        if(time_cnt >= I2C_HZ/2 -1) begin
-                            time_cnt <= 0;
+                        if(sda_cnt >= I2C_HZ/2 -1) begin
+                            sda_cnt <= 0;
                             scl_low <= 1'b0;
                             state <= DATA_HOLD;
                             bit_index <= bit_index - 1;
 
                         end
                         else begin
-                            time_cnt <= time_cnt + 1;
-                            if(time_cnt >= I2C_HZ / 2 - CLK_TICK_FOR_DATA_SETUPTIME_MIN * (100 + MARGIN_PERCENT)/100 -1) begin
+                            sda_cnt <= time_cnt + 1;
+                            if(sda_cnt >= I2C_HZ / 2 - CLK_TICK_FOR_DATA_SETUPTIME_MIN * (100 + MARGIN_PERCENT)/100 -1) begin
                                 sda_low <= !shift[bit_index];
                             end
                         end
